@@ -1,0 +1,10 @@
+[extend]
+useDefault = true
+
+[[rules]]
+id = "databricks-pat"
+description = "Databricks personal access token"
+regex = '''dapi[0-9a-f]{32}'''
+
+[allowlist]
+regexes = ['''\$\{[A-Z_]+\}''']

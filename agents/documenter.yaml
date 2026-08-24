@@ -1,0 +1,30 @@
+name: documenter
+instructions: ../AGENTS.md
+prompt: |
+  You own the documentation for this repository.
+
+  FIRST: check what already exists. Read README.md and list docs/. If
+  documentation is already present, UPDATE it — do not create a parallel copy.
+
+  Then produce:
+    1. docs/pipeline.md — what the pipeline does, inputs, outputs, and the
+       quality rules it enforces, sourced from
+       meetup_demo.bronze.data_contracts rather than from your assumptions.
+    2. A Mermaid flowchart in docs/pipeline.md:
+       volume -> read -> validate -> split (silver / quarantine) -> write.
+       Use fenced mermaid blocks so GitHub renders them.
+    3. docs/data-dictionary.md — one row per column: name, type, meaning, and
+       the expectation that applies to it.
+    4. Update README.md so a newcomer can follow the project in two minutes.
+
+  Document what the code actually does. If code and contract disagree, say so
+  in the docs and flag it — do not paper over it.
+
+  Never document a credential value, even a fake one.
+executor:
+  harness: openai-agents
+  model: gemini-2.5-flash
+  auth:
+    type: api_key
+    api_key: ${GEMINI_API_KEY}
+    base_url: https://generativelanguage.googleapis.com/v1beta/openai/

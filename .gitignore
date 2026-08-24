@@ -1,0 +1,29 @@
+# credentials — never commit
+.env
+.env.*
+.omnigent-keys
+*.pem
+*.key
+.databrickscfg
+.netrc
+credentials.json
+service-account*.json
+
+# agent state
+.claude/settings.local.json
+.claude-home/
+.omnigent/
+.ai-dev-kit/cache/
+*.session
+
+# python / build
+__pycache__/
+*.pyc
+.venv/
+dist/
+build/
+
+# local
+.DS_Store
+.idea/
+*.log

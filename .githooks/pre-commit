@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Block obvious credentials before they reach a public repo.
+set -euo pipefail
+
+if command -v gitleaks >/dev/null 2>&1; then
+  gitleaks protect --staged --redact --no-banner || {
+    echo "✗ gitleaks found a secret in staged changes. Commit blocked."; exit 1; }
+  exit 0
+fi
+
+PATTERNS='sk-ant-[A-Za-z0-9_-]{20,}|sk-proj-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9]{32,}|ghp_[A-Za-z0-9]{30,}|gho_[A-Za-z0-9]{30,}|AKIA[0-9A-Z]{16}|dapi[0-9a-f]{32}|AIza[0-9A-Za-z_-]{35}|-----BEGIN [A-Z ]*PRIVATE KEY-----'
+
+if git diff --cached -U0 | grep -nEi "$PATTERNS" >/dev/null 2>&1; then
+  echo "✗ Possible credential in staged changes:"
+  git diff --cached -U0 | grep -nEi "$PATTERNS" | sed 's/^/    /' | cut -c1-120
+  echo "  Commit blocked. Remove it, or --no-verify if you are certain."
+  exit 1
+fi
