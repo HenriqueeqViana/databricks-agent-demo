@@ -18,6 +18,7 @@ PIPELINES = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file_
 sys.path.insert(0, PIPELINES)
 
 import databricks_sql  # noqa: E402
+import data_contract    # noqa: E402
 import run_pipeline     # noqa: E402
 
 SILVER = "meetup_demo.silver.orders"
@@ -124,6 +125,41 @@ class TestSilverOrders(unittest.TestCase):
             self.assertEqual(
                 count(f"{table} WHERE _source_file IS NULL OR trim(_source_file) = ''"), 0,
                 f"{table} has empty _source_file")
+
+    # --- deduplication keeps the most recent order (requirement #4) ----------
+
+    def test_retained_row_is_the_most_recent_per_order_id(self):
+        """Every order_id in silver must carry the newest order_purchase_timestamp
+        seen for that id in the source -- proving recency (not cleanliness) decides
+        the dedup winner."""
+        stale = int(databricks_sql.scalar(f"""
+            SELECT count(*)
+            FROM {SILVER} s
+            JOIN (
+              SELECT order_id, max(CAST(order_purchase_timestamp AS TIMESTAMP)) AS max_opts
+              FROM {SOURCE}
+              GROUP BY order_id
+            ) m ON s.order_id = m.order_id
+            WHERE s.order_purchase_timestamp <> m.max_opts"""))
+        self.assertEqual(stale, 0, "silver retained an order that is not the most recent for its order_id")
+
+    # --- the contract itself (requirement #1) --------------------------------
+
+    def test_contract_source_is_reported(self):
+        """load_orders_contract() must return a non-empty rule set and say where
+        it came from. In this workspace the data_contracts table is absent, so it
+        resolves to the documented fallback; if the table is ever created this
+        test still passes (source == 'table')."""
+        rules, source = data_contract.load_orders_contract()
+        self.assertIn(source, {"table", "fallback"})
+        self.assertTrue(rules, "contract loaded no rules")
+        for r in rules:
+            self.assertIn(r["on_violation"], data_contract.VALID_DISPOSITIONS)
+        if source == "fallback":
+            self.assertIs(rules, data_contract.FALLBACK_ORDERS)
+            self.assertFalse(
+                data_contract.contract_table_present(),
+                "fallback used but data_contracts table appears to exist")
 
     # --- idempotency ---------------------------------------------------------
 
