@@ -14,6 +14,7 @@ from __future__ import annotations
 import os
 import sys
 import unittest
+from unittest import mock
 
 PIPELINES = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "pipelines")
 sys.path.insert(0, PIPELINES)
@@ -118,6 +119,129 @@ class TestGeneratedSql(unittest.TestCase):
         self.assertEqual(committed, data_contract.render_sql(data_contract.FALLBACK_ORDERS),
                          "silver_orders.sql is stale; regenerate with "
                          "`python pipelines/data_contract.py > pipelines/silver_orders.sql`")
+
+
+def _fake_result(columns, rows):
+    return {"columns": list(columns), "rows": [list(r) for r in rows]}
+
+
+class TestRulesFromTable(unittest.TestCase):
+    """Parse a realistic data_contracts-shaped result -- the production path.
+
+    The real table does not exist in this workspace, so databricks_sql.run is
+    mocked with a plausible schema/rows. No warehouse is used.
+    """
+
+    SCHEMA = ["dataset", "rule_name", "column_name", "on_violation", "violation_expr", "fix_expr"]
+    ROWS = [
+        ["orders", "customer_id_null", "customer_id", "quarantine", "customer_id IS NULL", None],
+        ["orders", "price_nonpositive", "price", "quarantine", "price <= 0", None],
+        ["orders", "junk_seller", "seller_state", "drop", "seller_state = 'XX'", None],
+        ["orders", "negative_freight", "freight_value", "fail", "freight_value < 0", None],
+        ["orders", "status_lowercase", "order_status", "fix", None, "lower(order_status)"],
+    ]
+
+    def _patch(self, columns=None, rows=None):
+        return mock.patch.object(
+            data_contract.databricks_sql, "run",
+            return_value=_fake_result(columns or self.SCHEMA, rows if rows is not None else self.ROWS))
+
+    def test_parses_realistic_schema_into_rules(self):
+        with self._patch():
+            rules = data_contract._rules_from_table()
+        by_name = {r["name"]: r for r in rules}
+        self.assertEqual(len(rules), 5)
+        self.assertEqual(by_name["customer_id_null"]["column"], "customer_id")
+        self.assertEqual({r["on_violation"] for r in rules},
+                         {"quarantine", "drop", "fail", "fix"})
+        fix = [r for r in rules if r["on_violation"] == "fix"][0]
+        self.assertEqual(fix["fix_expr"], "lower(order_status)")
+        q = [r for r in rules if r["on_violation"] == "quarantine"]
+        self.assertTrue(all("violation_expr" in r for r in q))
+        # The parsed rules must render into valid-looking SQL end to end.
+        sql = data_contract.render_sql(rules)
+        self.assertIn("lower(order_status) AS order_status", sql)
+        self.assertIn("(seller_state = 'XX') AS _is_dropped", sql)
+        self.assertIsNotNone(data_contract.fail_check_sql(rules))
+
+    def test_load_orders_contract_reads_table_when_present(self):
+        # run() answers both the DESCRIBE probe and the SELECT with a valid result,
+        # so the table reads as present and is parsed.
+        with self._patch():
+            rules, source = data_contract.load_orders_contract()
+        self.assertEqual(source, "table")
+        self.assertEqual(len(rules), 5)
+
+    def test_empty_contract_for_dataset_raises(self):
+        with self._patch(rows=[]):
+            with self.assertRaisesRegex(ValueError, "no rows for dataset"):
+                data_contract._rules_from_table()
+
+    def test_unknown_disposition_raises(self):
+        rows = [["orders", "bad_rule", "price", "banish", "price <= 0", None]]
+        with self._patch(rows=rows):
+            with self.assertRaisesRegex(ValueError, "unknown on_violation"):
+                data_contract._rules_from_table()
+
+    def test_missing_name_raises(self):
+        # No name-ish column at all -> rule name cannot be resolved.
+        cols = ["dataset", "column_name", "on_violation", "violation_expr"]
+        rows = [["orders", "price", "quarantine", "price <= 0"]]
+        with self._patch(columns=cols, rows=rows):
+            with self.assertRaisesRegex(ValueError, "missing a rule name"):
+                data_contract._rules_from_table()
+
+    def test_missing_column_raises(self):
+        rows = [["orders", "some_rule", None, "quarantine", "price <= 0", None]]
+        with self._patch(rows=rows):
+            with self.assertRaisesRegex(ValueError, "missing a target column"):
+                data_contract._rules_from_table()
+
+    def test_fix_without_expression_raises(self):
+        rows = [["orders", "status_fix", "order_status", "fix", None, None]]
+        with self._patch(rows=rows):
+            with self.assertRaisesRegex(ValueError, "no fix expression"):
+                data_contract._rules_from_table()
+
+    def test_expectation_without_expression_raises(self):
+        rows = [["orders", "price_rule", "price", "quarantine", None, None]]
+        with self._patch(rows=rows):
+            with self.assertRaisesRegex(ValueError, "no violation expression"):
+                data_contract._rules_from_table()
+
+
+class TestGeneratorValidation(unittest.TestCase):
+    """Fail-fast validation in the SQL generator -- no warehouse needed."""
+
+    def test_fix_rule_on_unknown_column_raises(self):
+        bad = [Rule(name="fix_ghost", column="not_a_column",
+                    on_violation="fix", fix_expr="upper(not_a_column)")]
+        with self.assertRaisesRegex(ValueError, "unknown column"):
+            data_contract.render_sql(bad)
+
+    def test_duplicate_fix_column_raises(self):
+        dup = [
+            Rule(name="fix_a", column="order_status", on_violation="fix",
+                 fix_expr="lower(order_status)"),
+            Rule(name="fix_b", column="order_status", on_violation="fix",
+                 fix_expr="upper(order_status)"),
+        ]
+        with self.assertRaisesRegex(ValueError, "multiple fix rules"):
+            data_contract.render_sql(dup)
+
+    def test_rule_name_with_apostrophe_is_escaped(self):
+        tricky = [Rule(name="o'brien's rule", column="price",
+                       on_violation="quarantine", violation_expr="price <= 0")]
+        sql = data_contract.render_sql(tricky)
+        # The apostrophes must be doubled inside the SQL string literal.
+        self.assertIn("THEN 'o''brien''s rule'", sql)
+        self.assertNotIn("THEN 'o'brien", sql)
+
+    def test_fail_rule_name_with_apostrophe_is_escaped(self):
+        tricky = [Rule(name="don't ship", column="freight_value",
+                       on_violation="fail", violation_expr="freight_value < 0")]
+        fc = data_contract.fail_check_sql(tricky)
+        self.assertIn("'don''t ship' AS rule", fc)
 
 
 class TestDispositionsLive(unittest.TestCase):

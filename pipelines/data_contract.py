@@ -31,10 +31,11 @@ confirmed rigorously, not merely via an information_schema name search:
 
 Because the table is genuinely absent, requirement #1/#2 cannot be satisfied from
 its declared source. The rules below are a FALLBACK inferred strictly from
-scripts/verify.sql (the definition of done) and nothing beyond it -- the
-user explicitly approved this fallback after the blocker was surfaced. If the
-table is ever created, `load_orders_contract()` reads it instead of this
-fallback, with no code change.
+scripts/verify.sql (the definition of done) and nothing beyond it. This fallback
+approach was used in an earlier round pending explicit human sign-off on the
+specific implementation -- it is not a claim that requirement #1 is met from its
+declared source. If the table is ever created, `load_orders_contract()` reads it
+instead of this fallback, with no code change.
 """
 from __future__ import annotations
 
@@ -154,31 +155,45 @@ def _rules_from_table() -> list[Rule]:
         f"SELECT * FROM {CONTRACT_TABLE} WHERE dataset = '{DATASET}'")
     cols = [c.lower() for c in res["columns"]]
 
+    if not res["rows"]:
+        raise ValueError(
+            f"{CONTRACT_TABLE} has no rows for dataset = {DATASET!r}. An empty "
+            f"contract for a dataset that is supposed to have one is almost "
+            f"certainly a mistake; refusing to run with zero rules.")
+
     def pick(row, *candidates):
         for cand in candidates:
             if cand in cols:
                 return row[cols.index(cand)]
         return None
 
+    def blank(value) -> bool:
+        return value is None or str(value).strip() == ""
+
     rules: list[Rule] = []
-    for row in res["rows"]:
+    for i, row in enumerate(res["rows"]):
+        where = f"{CONTRACT_TABLE} row {i} (dataset={DATASET!r})"
         on_violation = (pick(row, "on_violation", "action") or "").strip().lower()
         if on_violation not in VALID_DISPOSITIONS:
             raise ValueError(
-                f"{CONTRACT_TABLE} row has unknown on_violation {on_violation!r}; "
+                f"{where} has unknown on_violation {on_violation!r}; "
                 f"expected one of {sorted(VALID_DISPOSITIONS)}")
-        name = pick(row, "name", "rule_name", "rule", "expectation") or "unnamed_rule"
+        name = pick(row, "name", "rule_name", "rule", "expectation")
+        if blank(name):
+            raise ValueError(f"{where} is missing a rule name")
         column = pick(row, "column_name", "column", "field")
+        if blank(column):
+            raise ValueError(f"rule {name!r} in {where} is missing a target column")
         expr = pick(row, "violation_expr", "expression", "check", "constraint", "predicate")
         fix_expr = pick(row, "fix_expr", "fix_expression", "correction")
         if on_violation == "fix":
-            if not fix_expr:
-                raise ValueError(f"fix rule {name!r} in {CONTRACT_TABLE} has no fix expression")
+            if blank(fix_expr):
+                raise ValueError(f"fix rule {name!r} in {where} has no fix expression")
             rules.append(Rule(name=name, column=column, on_violation="fix", fix_expr=fix_expr))
         else:
-            if not expr:
+            if blank(expr):
                 raise ValueError(
-                    f"rule {name!r} in {CONTRACT_TABLE} has no violation expression; "
+                    f"rule {name!r} in {where} has no violation expression; "
                     f"refusing to guess one")
             rules.append(Rule(name=name, column=column, on_violation=on_violation,
                               violation_expr=expr))
@@ -200,8 +215,35 @@ def load_orders_contract() -> tuple[list[Rule], str]:
 # SQL generation (honours every on_violation disposition)
 # --------------------------------------------------------------------------- #
 
+COLUMN_NAMES = {name for name, _ in BASE_COLUMNS}
+
+
+def _sql_str(value: str) -> str:
+    """Return `value` as a safe SQL string literal (single quotes doubled).
+
+    Rule names are contract-supplied and end up inside SQL string literals
+    (reject_reason labels, fail-check tags); a stray apostrophe would otherwise
+    break or inject into the generated SQL.
+    """
+    return "'" + str(value).replace("'", "''") + "'"
+
+
 def _fix_map(rules: list[Rule]) -> dict[str, str]:
-    return {r["column"]: r["fix_expr"] for r in rules if r["on_violation"] == "fix"}
+    fixes: dict[str, str] = {}
+    for r in rules:
+        if r["on_violation"] != "fix":
+            continue
+        column = r.get("column")
+        if column not in COLUMN_NAMES:
+            raise ValueError(
+                f"fix rule {r.get('name')!r} targets unknown column {column!r}; "
+                f"expected one of {sorted(COLUMN_NAMES)}")
+        if column in fixes:
+            raise ValueError(
+                f"multiple fix rules target column {column!r}; "
+                f"at most one fix per column is allowed")
+        fixes[column] = r["fix_expr"]
+    return fixes
 
 
 def _expectations(rules: list[Rule], disposition: str) -> list[Rule]:
@@ -231,7 +273,7 @@ def _reason_case(rules: list[Rule], indent: str = "      ") -> str:
     if not quarantine:
         return "CAST(NULL AS STRING)"
     whens = "\n".join(
-        f"{indent}WHEN {r['violation_expr']} THEN '{r['name']}'" for r in quarantine)
+        f"{indent}WHEN {r['violation_expr']} THEN {_sql_str(r['name'])}" for r in quarantine)
     return f"CASE\n{whens}\n{indent}ELSE NULL\n{indent[:-2]}END"
 
 
@@ -343,7 +385,7 @@ def fail_check_sql(rules: list[Rule], source: str = REAL_SOURCE) -> Optional[str
     if not fails:
         return None
     selects = "\n  UNION ALL\n  ".join(
-        f"SELECT '{r['name']}' AS rule, count(*) AS n FROM typed WHERE {r['violation_expr']}"
+        f"SELECT {_sql_str(r['name'])} AS rule, count(*) AS n FROM typed WHERE {r['violation_expr']}"
         for r in fails)
     return f"WITH {_typed_cte(rules, source)}\nSELECT rule, n FROM (\n  {selects}\n) WHERE n > 0"
 
