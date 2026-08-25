@@ -16,7 +16,9 @@ FROM meetup_demo.silver.orders;
 SELECT
   (SELECT count(*) FROM meetup_demo.silver.orders)            AS silver,
   (SELECT count(*) FROM meetup_demo.silver.orders_quarantine) AS quarantine,
-  (SELECT count(*) FROM parquet.`/Volumes/meetup_demo/bronze/landing/orders`)
+  -- The volume holds a single file (landing/orders.parquet); the directory form
+  -- landing/orders does not resolve in this workspace (PATH_NOT_FOUND).
+  (SELECT count(*) FROM parquet.`/Volumes/meetup_demo/bronze/landing/orders.parquet`)
                                                               AS source;
 
 -- Why rows were rejected.
