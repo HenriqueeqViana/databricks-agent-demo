@@ -229,6 +229,34 @@ class TestGeneratorValidation(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "multiple fix rules"):
             data_contract.render_sql(dup)
 
+    def test_unknown_on_violation_raises_via_render(self):
+        bad = [Rule(name="mystery", column="price",
+                    on_violation="banish", violation_expr="price <= 0")]
+        with self.assertRaisesRegex(ValueError, "unknown on_violation"):
+            data_contract.render_sql(bad)
+
+    def test_nonfix_rule_on_unknown_column_raises_via_render(self):
+        # A quarantine (non-fix) rule on a bogus column used to slip through
+        # unvalidated and silently vanish from the SQL.
+        bad = [Rule(name="ghost_q", column="not_a_column",
+                    on_violation="quarantine", violation_expr="1=1")]
+        with self.assertRaisesRegex(ValueError, "unknown column"):
+            data_contract.render_sql(bad)
+
+    def test_validation_also_runs_in_fail_check(self):
+        bad_col = [Rule(name="ghost_f", column="not_a_column",
+                        on_violation="fail", violation_expr="1=1")]
+        with self.assertRaisesRegex(ValueError, "unknown column"):
+            data_contract.fail_check_sql(bad_col)
+        bad_disp = [Rule(name="mystery", column="price",
+                         on_violation="banish", violation_expr="price <= 0")]
+        with self.assertRaisesRegex(ValueError, "unknown on_violation"):
+            data_contract.fail_check_sql(bad_disp)
+
+    def test_validate_rules_accepts_the_fallback(self):
+        # Sanity: the real contract must pass validation unchanged.
+        data_contract.validate_rules(data_contract.FALLBACK_ORDERS)
+
     def test_rule_name_with_apostrophe_is_escaped(self):
         tricky = [Rule(name="o'brien's rule", column="price",
                        on_violation="quarantine", violation_expr="price <= 0")]

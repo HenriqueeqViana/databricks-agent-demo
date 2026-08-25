@@ -228,6 +228,35 @@ def _sql_str(value: str) -> str:
     return "'" + str(value).replace("'", "''") + "'"
 
 
+def validate_rules(rules: list[Rule]) -> None:
+    """Validate every rule before any SQL is generated.
+
+    Guarantees a malformed rule can never silently vanish from the output,
+    regardless of where it came from (table-loaded, fallback, or hand-built):
+
+      * on_violation must be one of VALID_DISPOSITIONS -- otherwise the rule
+        would match no disposition bucket and disappear from the SQL;
+      * a rule's target column, when present, must be a real source column --
+        _fix_map() only checked this for 'fix' rules, so a quarantine/drop/fail
+        rule on a bogus column previously went unvalidated.
+
+    render_sql() and fail_check_sql() both call this first.
+    """
+    for r in rules:
+        on_violation = r.get("on_violation")
+        if on_violation not in VALID_DISPOSITIONS:
+            raise ValueError(
+                f"rule {r.get('name')!r} has unknown on_violation {on_violation!r}; "
+                f"expected one of {sorted(VALID_DISPOSITIONS)}")
+        column = r.get("column")
+        if on_violation == "fix" and column is None:
+            raise ValueError(f"fix rule {r.get('name')!r} has no target column")
+        if column is not None and column not in COLUMN_NAMES:
+            raise ValueError(
+                f"rule {r.get('name')!r} targets unknown column {column!r}; "
+                f"expected one of {sorted(COLUMN_NAMES)}")
+
+
 def _fix_map(rules: list[Rule]) -> dict[str, str]:
     fixes: dict[str, str] = {}
     for r in rules:
@@ -292,6 +321,7 @@ def render_sql(
     quarantine: str = "meetup_demo.silver.orders_quarantine",
 ) -> str:
     """Render the full bronze->silver script for a given contract."""
+    validate_rules(rules)
     out_cols = ",\n  ".join(OUTPUT_COLUMNS)
     order_by = ",\n        ".join(DEDUP_ORDER_BY)
 
@@ -381,6 +411,7 @@ def fail_check_sql(rules: list[Rule], source: str = REAL_SOURCE) -> Optional[str
     run_pipeline.py runs this BEFORE writing the tables and raises if any row is
     returned, so a fail-flagged violation aborts the run.
     """
+    validate_rules(rules)
     fails = _expectations(rules, "fail")
     if not fails:
         return None
